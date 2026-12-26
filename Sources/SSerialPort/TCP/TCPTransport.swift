@@ -34,13 +34,13 @@ final class TCPTransport: SerialTransport {
 
     func open(events: @escaping @Sendable (SerialTransportEvent) -> Void) async throws {
         let opened = TCPSession(host: host, port: port, events: events)
-        session.withLock { $0 = opened }
         do {
             try await opened.open(timeout: timeout)
         } catch {
             await opened.close()
             throw error
         }
+        session.withLock { $0 = opened }
     }
 
     func write(_ data: Data) async throws {
@@ -155,7 +155,6 @@ private final class TCPSession: Sendable {
     }
 
     func close() async {
-        opened.resolve(.failure(SerialError.closedWhileOpening))
         if beginEnding(reason: nil) { connection.cancel() }
         await withCheckedContinuation { continuation in
             let isReleased = state.withLockUnchecked { state in

@@ -38,15 +38,18 @@ public final class SerialConnection: Sendable {
 
     private struct Storage {
         var phase = Phase.closed
-        var opening = 0
+        /// Counts the calls of `open`, to tell the current one from those that are over.
+        var attempt = 0
         var hub: IncomingHub?
+        /// Runs `open` of the transport for the current attempt.
+        var opening: Task<Void, any Error>?
+        /// Closes the transport after the last attempt that ended. The next one starts when it is done.
         var cleanup: Task<Void, Never>?
     }
 
     private let transport: any SerialTransport
     private let receiveBufferLimit: Int
     private let storage = OSAllocatedUnfairLock(uncheckedState: Storage())
-    private let openGate = AsyncGate()
 
     /// Creates a connection over your own transport.
     ///
@@ -89,84 +92,81 @@ public final class SerialConnection: Sendable {
     /// Connects to the device. Returns when data can be sent and received.
     public func open() async throws {
         let hub = IncomingHub(limit: receiveBufferLimit)
-        let opening = try storage.withLockUnchecked { storage in
+        let (attempt, opening) = try storage.withLockUnchecked { storage in
             switch storage.phase {
             case .opening, .open: throw SerialError.alreadyOpen
             case .closed, .lost: break
             }
             storage.phase = .opening
-            storage.opening += 1
+            storage.attempt += 1
             storage.hub = hub
-            return storage.opening
-        }
-        do {
-            // The gate keeps a new attempt from overlapping with one that was closed but still has to unwind.
-            try await openGate.run {
-                try await openTransport(attempt: opening, hub: hub)
-            }
-        } catch {
-            storage.withLockUnchecked { storage in
-                guard storage.opening == opening, case .opening = storage.phase else { return }
-                storage.phase = .closed
-            }
-            hub.finish(error)
-            throw error
-        }
-    }
-
-    private func openTransport(attempt: Int, hub: IncomingHub) async throws {
-        await storage.withLockUnchecked { $0.cleanup }?.value
-        guard !wasClosed(attempt) else { throw SerialError.closedWhileOpening }
-
-        do {
-            try await transport.open { [weak self] event in
-                switch event {
-                case .received(let data):
-                    hub.receive(data)
-                case .disconnected(let error):
-                    hub.finish(error)
-                    self?.connectionLost(attempt: attempt, error: error)
-                }
-            }
-        } catch {
-            throw wasClosed(attempt) ? SerialError.closedWhileOpening : error
+            let opening = openTransport(attempt: storage.attempt, hub: hub, after: storage.cleanup)
+            storage.opening = opening
+            return (storage.attempt, opening)
         }
 
-        let failure = storage.withLockUnchecked { storage -> SerialError? in
-            guard storage.opening == attempt else { return .closedWhileOpening }
-            switch storage.phase {
-            case .opening:
+        let result = await withTaskCancellationHandler { await opening.result } onCancel: { opening.cancel() }
+
+        // A caller that was cancelled as well gets the error for that.
+        let closed: any Error = Task.isCancelled ? CancellationError() : SerialError.closedWhileOpening
+        let (failure, cleanup) = storage.withLockUnchecked { storage -> ((any Error)?, Task<Void, Never>?) in
+            guard storage.attempt == attempt else { return (closed, nil) }
+            switch (storage.phase, result) {
+            case (.opening, .success):
                 storage.phase = .open
-                return nil
-            case .lost(let error):
-                return error
-            case .open, .closed:
-                return .closedWhileOpening
+                return (nil, nil)
+            case (.opening, .failure(let error)):
+                storage.phase = .closed
+                return (error, nil)
+            case (.lost, .failure(let error)):
+                return (error, nil)
+            case (.lost(let error), .success):
+                return (error, storage.cleanup)
+            case (.closed, _), (.open, _):
+                return (closed, storage.cleanup)
             }
         }
-        if let failure {
-            await transport.close()
-            throw failure
+        guard let failure else { return }
+        hub.finish(failure)
+        await cleanup?.value
+        throw failure
+    }
+
+    /// A task of its own, so that ``close()`` can cancel it.
+    private func openTransport(
+        attempt: Int, hub: IncomingHub, after cleanup: Task<Void, Never>?
+    ) -> Task<Void, any Error> {
+        let events: @Sendable (SerialTransportEvent) -> Void = { [weak self] event in
+            switch event {
+            case .received(let data):
+                hub.receive(data)
+            case .disconnected(let error):
+                hub.finish(error)
+                self?.connectionLost(attempt: attempt, error: error)
+            }
+        }
+        return Task { [transport] in
+            await cleanup?.value
+            try Task.checkCancellation()
+            try await transport.open(events: events)
         }
     }
 
-    private func wasClosed(_ attempt: Int) -> Bool {
-        storage.withLockUnchecked { storage in
-            if case .closed = storage.phase { return true }
-            return storage.opening != attempt
+    /// Closes the transport as soon as its `open` is over, if that succeeded.
+    private func closeTransport(_ storage: inout Storage) {
+        storage.cleanup = Task { [transport, opening = storage.opening] in
+            guard case .success = await opening?.result else { return }
+            await transport.close()
         }
     }
 
     private func connectionLost(attempt: Int, error: SerialError) {
         storage.withLockUnchecked { storage in
-            guard storage.opening == attempt else { return }
+            guard storage.attempt == attempt else { return }
             switch storage.phase {
-            case .opening:
-                // openTransport sees this and cleans up.
+            case .opening, .open:
                 storage.phase = .lost(error)
-            case .open:
-                storage.phase = .lost(error)
-                storage.cleanup = Task { [transport] in await transport.close() }
+                closeTransport(&storage)
             case .closed, .lost:
                 break
             }
@@ -186,7 +186,8 @@ public final class SerialConnection: Sendable {
                 return (storage.cleanup, nil)
             case .opening, .open:
                 storage.phase = .closed
-                storage.cleanup = Task { [transport] in await transport.close() }
+                storage.opening?.cancel()
+                closeTransport(&storage)
                 return (storage.cleanup, storage.hub)
             }
         }

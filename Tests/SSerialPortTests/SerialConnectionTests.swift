@@ -126,6 +126,63 @@ struct SerialConnectionTests {
         #expect(connection.state == .open)
     }
 
+    /// Notices calls that overlap, and gives them many chances to.
+    private final class StrictTransport: SerialTransport {
+        struct State {
+            var isBusy = false
+            var isOpen = false
+            var overlaps = 0
+        }
+
+        let state = OSAllocatedUnfairLock(initialState: State())
+
+        private func alone(_ operation: () async throws -> Bool) async rethrows {
+            state.withLock { state in
+                if state.isBusy { state.overlaps += 1 }
+                state.isBusy = true
+            }
+            defer { state.withLock { $0.isBusy = false } }
+            let isOpen = try await operation()
+            state.withLock { $0.isOpen = isOpen }
+        }
+
+        func open(events: @escaping @Sendable (SerialTransportEvent) -> Void) async throws {
+            try await alone {
+                for _ in 0..<Int.random(in: 0...3) {
+                    try Task.checkCancellation()
+                    await Task.yield()
+                }
+                return true
+            }
+        }
+
+        func close() async {
+            await alone {
+                await Task.yield()
+                return false
+            }
+        }
+
+        func write(_ data: Data) async throws {}
+    }
+
+    @Test func closeReleasesTheDeviceAtAnyMomentOfOpening() async throws {
+        let transport = StrictTransport()
+        let connection = SerialConnection(transport: transport)
+        var stillOpen = 0
+        for _ in 0..<2000 {
+            let opening = Task { try await connection.open() }
+            while connection.state == .closed { await Task.yield() }
+            for _ in 0..<Int.random(in: 0...4) { await Task.yield() }
+            await connection.close()
+            if transport.state.withLock({ $0.isOpen }) { stillOpen += 1 }
+            _ = await opening.result
+        }
+        #expect(stillOpen == 0)
+        #expect(transport.state.withLock { $0.overlaps } == 0)
+        #expect(connection.state == .closed)
+    }
+
     @Test func lossDuringOpenKeepsTheReason() async throws {
         let connection = SerialConnection(transport: transport)
         transport.state.withLockUnchecked { $0.openHold = OneShot() }
@@ -145,6 +202,18 @@ struct SerialConnectionTests {
         opening.cancel()
         await #expect(throws: CancellationError.self) { try await opening.value }
         #expect(connection.state == .closed)
+    }
+
+    @Test func cancelledOpenStaysCancelledWhenClosed() async throws {
+        let connection = SerialConnection(transport: transport)
+        for round in 1...100 {
+            transport.state.withLockUnchecked { $0.openHold = OneShot() }
+            let opening = Task { try await connection.open() }
+            await expectEventually { transport.openCount == round }
+            opening.cancel()
+            await connection.close()
+            await #expect(throws: CancellationError.self) { try await opening.value }
+        }
     }
 
     @Test func cancelledReaderLosesNothing() async throws {

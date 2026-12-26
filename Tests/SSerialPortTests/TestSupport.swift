@@ -56,7 +56,7 @@ final class FakeTransport: SerialTransport {
         var openCount = 0
         var closeCount = 0
         var openError: SerialError?
-        /// If set, `open` waits for this or for `close`.
+        /// If set, `open` waits for this or until it is cancelled.
         var openHold: OneShot<Void>?
     }
 
@@ -82,8 +82,7 @@ final class FakeTransport: SerialTransport {
         state.withLockUnchecked { state in
             state.closeCount += 1
             state.events = nil
-            return state.openHold
-        }?.resolve(.failure(SerialError.notOpen))
+        }
     }
 
     func send(_ event: SerialTransportEvent) {

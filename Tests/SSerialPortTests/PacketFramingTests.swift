@@ -51,10 +51,36 @@ struct PacketFramingTests {
     }
 
     @Test func tooLongPacketThrows() async throws {
-        let input = chunks([pattern(50), pattern(51)])
+        let input = chunks([pattern(60), pattern(60)])
         await #expect(throws: SerialError.packetTooLong(limit: 100)) {
             _ = try await input.packets(delimitedBy: "no such text".data, maximumLength: 100).collect()
         }
+    }
+
+    @Test(arguments: [1, 7, 100, 101, 102, 500])
+    func lengthLimitDoesNotDependOnChunks(chunkSize: Int) async throws {
+        func packets(length: Int) async throws -> [Data] {
+            let bytes = Data(repeating: 65, count: length) + "\r\n".data
+            let input = chunks(stride(from: 0, to: bytes.count, by: chunkSize).map {
+                Data(bytes[$0..<min($0 + chunkSize, bytes.count)])
+            })
+            return try await input.packets(delimitedBy: "\r\n".data, maximumLength: 100).collect()
+        }
+        #expect(try await packets(length: 100).map(\.count) == [100])
+        await #expect(throws: SerialError.packetTooLong(limit: 100)) { _ = try await packets(length: 101) }
+    }
+
+    @Test func nothingFollowsATooLongPacket() async throws {
+        let input = chunks([Data(repeating: 65, count: 11) + "\nnext\n".data])
+        var iterator = input.packets(delimitedBy: "\n".data, maximumLength: 10).makeAsyncIterator()
+        await #expect(throws: SerialError.packetTooLong(limit: 10)) { _ = try await iterator.next() }
+        #expect(try await iterator.next() == nil)
+    }
+
+    @Test func noLimitIsPossible() async throws {
+        let packets = try await chunks(["a\r".data, "\nb".data])
+            .packets(delimitedBy: "\r\n".data, maximumLength: .max).collect()
+        #expect(packets == ["a".data])
     }
 
     @Test func largeChunkOfSmallPacketsIsNotTooLong() async throws {
@@ -141,5 +167,35 @@ struct PacketFramingTests {
         await #expect(throws: SerialError.packetTooLong(limit: 100)) {
             _ = try await input.packets(idleGap: .seconds(10), maximumLength: 100).collect()
         }
+    }
+
+    @Test func unreadDataBehindASlowLoopIsLimited() async throws {
+        let (stream, input) = AsyncThrowingStream<Data, any Error>.makeStream()
+        var iterator = IdleGapSequence(base: stream, gap: .milliseconds(50), maximumLength: 100, unreadLimit: 10)
+            .makeAsyncIterator()
+        input.yield("1".data)
+        #expect(try await iterator.next() == "1".data)
+        // All of this arrives while nobody asks for the next packet.
+        for _ in 0..<5 { input.yield("1234".data) }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(try await iterator.next() == "12341234".data)
+        await #expect(throws: SerialError.receiveBufferFull(limit: 10)) { _ = try await iterator.next() }
+        #expect(try await iterator.next() == nil)
+    }
+
+    @Test func tooLongPacketAfterAPauseThrows() async throws {
+        let (stream, input) = AsyncThrowingStream<Data, any Error>.makeStream()
+        var iterator = stream.packets(idleGap: .milliseconds(50), maximumLength: 5).makeAsyncIterator()
+        input.yield("1".data)
+        #expect(try await iterator.next() == "1".data)
+        // Both arrive while nobody asks for the next packet.
+        input.yield("12345".data)
+        try await Task.sleep(for: .milliseconds(200))
+        input.yield("abcdef".data)
+        input.finish()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(try await iterator.next() == "12345".data)
+        await #expect(throws: SerialError.packetTooLong(limit: 5)) { _ = try await iterator.next() }
+        #expect(try await iterator.next() == nil)
     }
 }

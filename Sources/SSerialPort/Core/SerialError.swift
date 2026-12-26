@@ -3,6 +3,8 @@ import Foundation
 /// Everything that can go wrong with a ``SerialConnection``.
 ///
 /// Cancelling the task that waits for a call throws `CancellationError` instead.
+///
+/// Later versions may add cases, so give a `switch` over this type a `default`.
 public enum SerialError: Error, Equatable, Sendable {
     /// The connection has not been opened, or it was closed.
     case notOpen

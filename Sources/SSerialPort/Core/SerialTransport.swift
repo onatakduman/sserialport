@@ -7,9 +7,11 @@ import Foundation
 ///
 /// ``SerialConnection`` calls these methods in a fixed order, so a transport does not have to guard
 /// against a second `open` or a `write` before `open`:
-/// - `open` is never called while an earlier `open` or `close` is still running, with one exception:
-///   `close` may be called during `open` and must make that `open` throw soon.
+/// - Calls to `open` and `close` never overlap. `close` is only called after an `open` that succeeded.
+/// - The task that runs `open` is cancelled when the caller gives up or closes the connection. `open` must then
+///   throw soon.
 /// - `write` may be called from several tasks at once. The bytes of one call must stay together.
+/// - `close` may be called while writes are running, and must make them throw soon.
 public protocol SerialTransport: Sendable {
     /// Connects to the device and starts to report events.
     ///
@@ -21,7 +23,7 @@ public protocol SerialTransport: Sendable {
     /// Sends all bytes, or throws.
     func write(_ data: Data) async throws
 
-    /// Releases the device. Does nothing if the transport is not open.
+    /// Releases the device.
     func close() async
 
     /// Sets the DTR and RTS lines. `nil` leaves a line as it is.

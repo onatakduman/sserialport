@@ -34,6 +34,7 @@ enum BluetoothLinkEvent: Equatable, Sendable {
     case received(Data)
     case writeCompleted(error: String?)
     case readyToWrite
+    /// The connection ended, or something failed that makes it useless.
     case disconnected(String)
 
     struct WriteSupport: OptionSet, Sendable {

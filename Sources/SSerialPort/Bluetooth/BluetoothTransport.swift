@@ -48,13 +48,13 @@ final class BluetoothTransport: SerialTransport {
 
     func open(events: @escaping @Sendable (SerialTransportEvent) -> Void) async throws {
         let opened = BluetoothSession(deviceID: deviceID, profile: profile, link: makeLink(), events: events)
-        session.withLock { $0 = opened }
         do {
             try await opened.open(timeout: timeout)
         } catch {
             await opened.close()
             throw error
         }
+        session.withLock { $0 = opened }
     }
 
     func write(_ data: Data) async throws {
@@ -168,7 +168,7 @@ private final class BluetoothSession: Sendable {
             if advance(from: phase, to: .subscribing) { link.subscribe() }
 
         case (.subscribing, .subscribed(let error)):
-            if let error { return lose(.incompatibleDevice("subscribing failed, \(error)")) }
+            if let error { return lose(.connectionFailed("subscribing to notifications failed, \(error)")) }
             if advance(from: phase, to: .open) { opened.succeed() }
 
         // The first bytes can overtake the answer to the subscription.
@@ -270,10 +270,11 @@ private final class BluetoothSession: Sendable {
     }
 
     func close() async {
-        if end(reason: nil) { opened.resolve(.failure(SerialError.closedWhileOpening)) }
+        end(reason: nil)
         await link.disconnect()
     }
 
+    @discardableResult
     private func end(reason: SerialError?) -> Bool {
         let waiting = state.withLockUnchecked { state -> [OneShot<Void>]? in
             guard state.phase != .ended else { return nil }

@@ -1,6 +1,7 @@
 #if os(macOS)
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import SSerialPort
 
@@ -60,6 +61,17 @@ final class PseudoTerminal: @unchecked Sendable {
         device = -1
     }
 
+    /// How often this process has the port open, without the one time by the test itself.
+    var openDescriptors: Int {
+        var port = stat()
+        stat(path, &port)
+        let count = (0..<1024).count { descriptor in
+            var file = stat()
+            return fstat(Int32(descriptor), &file) == 0 && file.st_rdev == port.st_rdev && file.st_mode == port.st_mode
+        }
+        return count - 1
+    }
+
     var settings: termios {
         var settings = termios()
         tcgetattr(port, &settings)
@@ -69,6 +81,60 @@ final class PseudoTerminal: @unchecked Sendable {
 
 @Suite("Wired, over a pseudo terminal", .timeLimit(.minutes(1)))
 struct WiredTransportTests {
+    /// Opens pseudo terminals, the first time only after `finish` was called, like a driver that takes its time.
+    private final class SlowDriver: Sendable {
+        let hasStarted = OSAllocatedUnfairLock(initialState: false)
+        let descriptors = OSAllocatedUnfairLock<[Int32]>(initialState: [])
+        private let mayFinish = DispatchSemaphore(value: 0)
+
+        func makeConnection(path: String) -> SerialConnection {
+            SerialConnection(transport: WiredTransport(path: path, settings: SerialSettings()) { path, settings in
+                if self.hasStarted.withLock({ hasStarted in defer { hasStarted = true }; return !hasStarted }) {
+                    // The limit lets a broken library fail the test instead of blocking it.
+                    _ = self.mayFinish.wait(timeout: .now() + 10)
+                }
+                let descriptor = try SerialPortFile.open(path: path, settings: settings)
+                self.descriptors.withLock { $0.append(descriptor) }
+                return descriptor
+            })
+        }
+
+        func finish() { mayFinish.signal() }
+    }
+
+    @Test(arguments: [true, false])
+    func givingUpWhileTheDriverBlocks(byClosing: Bool) async throws {
+        let terminal = try PseudoTerminal()
+        let driver = SlowDriver()
+        let connection = driver.makeConnection(path: terminal.path)
+        let opening = Task { try await connection.open() }
+        await expectEventually { driver.hasStarted.withLock { $0 } }
+
+        // Both return although the driver still blocks.
+        if byClosing {
+            await connection.close()
+            await #expect(throws: SerialError.closedWhileOpening) { try await opening.value }
+        } else {
+            opening.cancel()
+            await #expect(throws: CancellationError.self) { try await opening.value }
+        }
+        #expect(connection.state == .closed)
+        #expect(driver.descriptors.withLock { $0.isEmpty })
+
+        // The next attempt waits for the driver, and the late descriptor is not left open.
+        let next = Task { try await connection.open() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(connection.state == .opening)
+        driver.finish()
+        try await next.value
+        #expect(driver.descriptors.withLock { $0.count } == 2)
+        #expect(terminal.openDescriptors == 1)
+        terminal.send("ok".data)
+        #expect(try await connection.incoming.bytes(count: 2) == "ok".data)
+        await connection.close()
+        #expect(terminal.openDescriptors == 0)
+    }
+
     @Test func dataInBothDirections() async throws {
         let terminal = try PseudoTerminal()
         let connection = SerialConnection.wired(path: terminal.path)
@@ -240,20 +306,12 @@ struct WiredTransportTests {
 
     @Test func closingReleasesTheDescriptor() async throws {
         let terminal = try PseudoTerminal()
-        func openDescriptors() -> Int {
-            var port = stat()
-            stat(terminal.path, &port)
-            return (0..<1024).count { descriptor in
-                var file = stat()
-                return fstat(Int32(descriptor), &file) == 0 && file.st_rdev == port.st_rdev && file.st_mode == port.st_mode
-            }
-        }
-        let before = openDescriptors()
+        #expect(terminal.openDescriptors == 0)
         let connection = SerialConnection.wired(path: terminal.path)
         try await connection.open()
-        #expect(openDescriptors() == before + 1)
+        #expect(terminal.openDescriptors == 1)
         await connection.close()
-        #expect(openDescriptors() == before)
+        #expect(terminal.openDescriptors == 0)
     }
 
     @Test func openErrorsNameTheirReason() async throws {

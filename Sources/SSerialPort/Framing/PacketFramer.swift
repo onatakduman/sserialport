@@ -15,7 +15,7 @@ public protocol PacketFramer: Sendable {
 
 /// Packets that end with a fixed byte sequence, such as a newline. The delimiter is not part of the packet.
 public struct DelimiterFramer: PacketFramer {
-    private let delimiter: Data
+    fileprivate let delimiter: Data
     private let omittingEmptyPackets: Bool
     private var searched = 0
 
@@ -84,28 +84,38 @@ public struct PacketSequence<Base: AsyncSequence, Framer: PacketFramer>: AsyncSe
         private var base: Base.AsyncIterator
         private var framer: Framer
         private let maximumLength: Int
+        /// How many of the unfinished bytes may belong to a delimiter that is still arriving.
+        private let delimiterAllowance: Int
         private var buffer = Data()
+        private var isFinished = false
 
         fileprivate init(base: Base.AsyncIterator, framer: Framer, maximumLength: Int) {
             self.base = base
             self.framer = framer
             self.maximumLength = maximumLength
+            delimiterAllowance = (framer as? DelimiterFramer).map { $0.delimiter.count - 1 } ?? 0
         }
 
         public mutating func next() async throws -> Data? {
-            while true {
+            while !isFinished {
                 if let packet = try framer.nextPacket(from: &buffer) {
+                    guard packet.count <= maximumLength else { throw tooLong() }
                     // A slice keeps the indices of the buffer. A copy starts at 0, as callers expect.
                     return Data(packet)
                 }
-                guard buffer.count <= maximumLength else {
-                    throw SerialError.packetTooLong(limit: maximumLength)
-                }
+                guard buffer.count - delimiterAllowance <= maximumLength else { throw tooLong() }
                 guard let chunk = try await base.next() else { return nil }
                 // Removing from the front only moves the start of the slice. Copy to let go of the used bytes.
                 if buffer.startIndex != 0 { buffer = Data(buffer) }
                 buffer.append(chunk)
             }
+            return nil
+        }
+
+        private mutating func tooLong() -> SerialError {
+            isFinished = true
+            buffer = Data()
+            return .packetTooLong(limit: maximumLength)
         }
     }
 }
@@ -119,7 +129,7 @@ extension AsyncSequence where Element == Data {
     ///
     /// - Parameters:
     ///   - omittingEmptyPackets: Whether to skip packets without content, such as blank lines.
-    ///   - maximumLength: If this many bytes arrive without a delimiter, the loop throws
+    ///   - maximumLength: The longest packet to accept. A longer one ends the loop with
     ///     ``SerialError/packetTooLong(limit:)``.
     public func packets(
         delimitedBy delimiter: Data,
@@ -139,8 +149,8 @@ extension AsyncSequence where Element == Data {
 
     /// Splits the data with your own ``PacketFramer``.
     ///
-    /// - Parameter maximumLength: If more bytes than this are left without a complete packet, the loop throws
-    ///   ``SerialError/packetTooLong(limit:)``.
+    /// - Parameter maximumLength: If a packet is longer, or more bytes than this wait for the rest of a packet, the loop
+    ///   ends with ``SerialError/packetTooLong(limit:)``. Leave room for headers that are not part of your packets.
     public func packets<Framer: PacketFramer>(
         using framer: Framer,
         maximumLength: Int = SerialConnection.defaultMaximumPacketLength

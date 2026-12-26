@@ -104,8 +104,7 @@ extension IncomingHub.Listener {
 
 /// A first-in, first-out queue of data chunks that knows its size in bytes.
 struct ChunkQueue: Sendable {
-    private var chunks: [Data] = []
-    private var head = 0
+    private var chunks = Queue<Data>()
     private(set) var byteCount = 0
 
     mutating func append(_ data: Data) {
@@ -114,18 +113,8 @@ struct ChunkQueue: Sendable {
     }
 
     mutating func popFirst() -> Data? {
-        guard head < chunks.count else { return nil }
-        let chunk = chunks[head]
-        chunks[head] = Data()
-        head += 1
+        guard let chunk = chunks.popFirst() else { return nil }
         byteCount -= chunk.count
-        if head == chunks.count {
-            chunks.removeAll(keepingCapacity: true)
-            head = 0
-        } else if head >= 64, head * 2 >= chunks.count {
-            chunks.removeFirst(head)
-            head = 0
-        }
         return chunk
     }
 
@@ -133,3 +122,30 @@ struct ChunkQueue: Sendable {
         while byteCount > limit, popFirst() != nil {}
     }
 }
+
+/// A first-in, first-out queue that does not move all elements each time one is taken out.
+struct Queue<Element> {
+    private var elements: [Element?] = []
+    private var head = 0
+
+    mutating func append(_ element: Element) {
+        elements.append(element)
+    }
+
+    mutating func popFirst() -> Element? {
+        guard head < elements.count else { return nil }
+        let element = elements[head]
+        elements[head] = nil
+        head += 1
+        if head == elements.count {
+            elements.removeAll(keepingCapacity: true)
+            head = 0
+        } else if head >= 64, head * 2 >= elements.count {
+            elements.removeFirst(head)
+            head = 0
+        }
+        return element
+    }
+}
+
+extension Queue: Sendable where Element: Sendable {}

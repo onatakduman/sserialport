@@ -191,7 +191,7 @@ struct BluetoothTransportTests {
              .incompatibleDevice("characteristic 6E400002-B5A3-F393-E0A9-E50E24DCCA9E cannot be written")),
             ({ $0.characteristics = .characteristics(write: .withResponse, notifySupported: false) },
              .incompatibleDevice("characteristic 6E400003-B5A3-F393-E0A9-E50E24DCCA9E sends no notifications")),
-            ({ $0.subscribe = .subscribed(error: "refused") }, .incompatibleDevice("subscribing failed, refused")),
+            ({ $0.subscribe = .subscribed(error: "refused") }, .connectionFailed("subscribing to notifications failed, refused")),
         ]
         for (change, error) in cases {
             let link = FakeBluetoothLink()

@@ -82,7 +82,8 @@ final class CoreBluetoothLink: NSObject, BluetoothLink, @unchecked Sendable {
     func writeWithoutResponse(_ data: Data) -> Bool {
         queue.sync {
             guard let peripheral, let writeCharacteristic else { return false }
-            // The flag is about earlier writes. Before the first one there is nothing to wait for.
+            // The flag turns true "after the current writes have been flushed", as CBPeripheral.h puts it. Before the
+            // first write it can be false with nothing to flush, and the callback to wait for would never come.
             guard peripheral.canSendWriteWithoutResponse || !hasWritten else { return false }
             hasWritten = true
             peripheral.writeValue(data, for: writeCharacteristic, type: .withoutResponse)
@@ -145,11 +146,19 @@ extension CoreBluetoothLink: CBCentralManagerDelegate {
 
 extension CoreBluetoothLink: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: (any Error)?) {
+        if let error {
+            events?(.disconnected(error.localizedDescription))
+            return
+        }
         service = peripheral.services?.first { $0.uuid == serviceID }
         events?(.service(isFound: service != nil))
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: (any Error)?) {
+        if let error {
+            events?(.disconnected(error.localizedDescription))
+            return
+        }
         writeCharacteristic = service.characteristics?.first { $0.uuid == writeID }
         notifyCharacteristic = service.characteristics?.first { $0.uuid == notifyID }
         let write = writeCharacteristic.map { characteristic in
@@ -169,8 +178,13 @@ extension CoreBluetoothLink: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: (any Error)?) {
-        guard error == nil, characteristic.uuid == notifyID, let value = characteristic.value else { return }
-        events?(.received(value))
+        guard characteristic.uuid == notifyID else { return }
+        if let error {
+            // Bytes are missing. Going on would hide that.
+            events?(.disconnected(error.localizedDescription))
+        } else if let value = characteristic.value {
+            events?(.received(value))
+        }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: (any Error)?) {

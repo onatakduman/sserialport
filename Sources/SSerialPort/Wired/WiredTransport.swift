@@ -19,23 +19,33 @@ extension SerialConnection {
 final class WiredTransport: SerialTransport {
     private let path: String
     private let settings: SerialSettings
+    private let openFile: @Sendable (String, SerialSettings) throws -> Int32
+    /// Opens one at a time, so that an attempt that was given up cannot get in the way of the next one.
+    private let openQueue = DispatchQueue(label: "SSerialPort.WiredTransport.open", qos: .userInitiated)
     private let session = OSAllocatedUnfairLock<WiredSession?>(initialState: nil)
 
-    init(path: String, settings: SerialSettings) {
+    /// - Parameter openFile: Returns the descriptor of the configured port. Tests replace it.
+    init(
+        path: String, settings: SerialSettings,
+        openFile: @escaping @Sendable (String, SerialSettings) throws -> Int32 = {
+            try SerialPortFile.open(path: $0, settings: $1)
+        }
+    ) {
         self.path = path
         self.settings = settings
+        self.openFile = openFile
     }
 
     func open(events: @escaping @Sendable (SerialTransportEvent) -> Void) async throws {
-        let opened: WiredSession = try await withCheckedThrowingContinuation { continuation in
-            // Opening a port can block for as long as its driver likes.
-            DispatchQueue.global(qos: .userInitiated).async { [path, settings] in
-                continuation.resume(with: Result {
-                    let descriptor = try SerialPortFile.open(path: path, settings: settings)
-                    return WiredSession(path: path, descriptor: descriptor, events: events)
-                })
-            }
+        let opening = OneShot<Int32>()
+        // Opening a port can block for as long as its driver likes, and nothing can interrupt it. A cancelled caller
+        // does not wait for it, so the descriptor may come when nobody wants it any more.
+        openQueue.async { [path, settings, openFile] in
+            guard !opening.isResolved else { return }
+            let result = Result { try openFile(path, settings) }
+            if !opening.resolve(result), case .success(let descriptor) = result { Darwin.close(descriptor) }
         }
+        let opened = WiredSession(path: path, descriptor: try await opening.value(), events: events)
         session.withLock { $0 = opened }
         opened.start()
     }
