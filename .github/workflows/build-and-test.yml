@@ -35,7 +35,12 @@ jobs:
 
       - name: Test on an iOS simulator
         run: |
-          simulator=$(xcodebuild -scheme SSerialPort -showdestinations 2>/dev/null \
-            | sed -nE 's/.*platform:iOS Simulator,.* id:([0-9A-F-]{36}),.* name:iPhone.*/\1/p' | head -n 1)
-          test -n "$simulator"
+          # The images have simulators for several iOS versions. Take an iPhone with the one that belongs to this Xcode.
+          version=$(xcrun --sdk iphonesimulator --show-sdk-version)
+          simulator=$(xcrun simctl list devices "iOS $version" available \
+            | sed -nE 's/^ *iPhone.* \(([0-9A-F-]{36})\).*/\1/p' | head -n 1)
+          if [ -z "$simulator" ]; then
+            echo "::error::No iPhone simulator with iOS $version"
+            exit 1
+          fi
           xcodebuild test -scheme SSerialPort -destination "id=$simulator"

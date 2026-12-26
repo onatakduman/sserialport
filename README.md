@@ -1,5 +1,7 @@
 # SSerialPort
 
+[![Build and test](https://github.com/onatakduman/sserialport/actions/workflows/build-and-test.yml/badge.svg)](https://github.com/onatakduman/sserialport/actions/workflows/build-and-test.yml)
+
 Serial communication for Apple apps with one Swift concurrency API: wired ports on the Mac, Bluetooth LE serial
 modules, and serial devices behind a TCP bridge.
 
@@ -219,6 +221,9 @@ Checked on one Mac with macOS 27.2, Xcode 27.3 (Swift 6.4) and an iPhone simulat
 - The Bluetooth logic works against a simulated radio: discovery steps, splitting of writes, cancelled and refused
   writes, lost connections.
 
+GitHub Actions builds the package and runs the same tests on macOS 15 and macOS 26, each with an iPhone simulator.
+The badge at the top shows the latest result.
+
 **Not tried so far:**
 
 - Any real hardware: USB adapters, Bluetooth modules, network bridges
@@ -227,8 +232,7 @@ Checked on one Mac with macOS 27.2, Xcode 27.3 (Swift 6.4) and an iPhone simulat
 - The thin layer that calls Core Bluetooth, and scanning with a real radio
 - Physical iPhones and iPads
 - Sandboxed apps
-- Systems older than macOS 27 and iOS 27, and Swift compilers older than 6.4
-- The GitHub Actions workflow in this repository
+- Systems older than these, and Swift compilers older than 6.1
 
 If you try one of these, please open an issue and say how it went.
 
