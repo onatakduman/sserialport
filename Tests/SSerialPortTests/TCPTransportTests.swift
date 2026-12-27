@@ -41,8 +41,28 @@ final class LocalBridge: Sendable {
         var iterator = clients.makeAsyncIterator()
         return try #require(await iterator.next())
     }
+}
 
-    func stop() { listener.cancel() }
+/// A port of this machine that refuses connections.
+///
+/// A cancelled `NWListener` may accept for a moment longer, and a port that is bound without listening does not
+/// answer at all. So this takes a free port and closes it before it returns.
+func closedPort() throws -> UInt16 {
+    let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+    try #require(descriptor >= 0)
+    defer { close(descriptor) }
+    var address = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    address.sin_len = UInt8(length)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = inet_addr("127.0.0.1")
+    let isBound = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(descriptor, $0, length) == 0 && getsockname(descriptor, $0, &length) == 0
+        }
+    }
+    try #require(isBound)
+    return UInt16(bigEndian: address.sin_port)
 }
 
 extension NWConnection {
@@ -127,10 +147,7 @@ struct TCPTransportTests {
     }
 
     @Test func refusedConnectionFailsAtOnce() async throws {
-        let bridge = try await LocalBridge()
-        bridge.stop()
-        try await Task.sleep(for: .milliseconds(100))
-        let connection = SerialConnection.tcp(host: "127.0.0.1", port: bridge.port)
+        let connection = SerialConnection.tcp(host: "127.0.0.1", port: try closedPort())
         let start = ContinuousClock.now
         let error = await #expect(throws: SerialError.self) { try await connection.open() }
         guard case .connectionFailed = error else {
